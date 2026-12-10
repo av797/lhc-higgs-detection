@@ -1,0 +1,467 @@
+import os
+import time
+import torch
+import torch.nn as nn
+
+from torch.utils.data import TensorDataset, DataLoader
+
+from metrics import calculate_ams
+from sklearn.metrics import roc_auc_score, f1_score
+
+
+# ==================================================
+# 1. Configuration and hyperparameters
+# ==================================================
+
+torch.manual_seed(456)
+
+NUM_EPOCHS = 30
+BATCH_SIZE = 1024
+LEARNING_RATE = 0.001
+
+# Train one fold first to verify everything works, then
+# raise this. None means train all 70 folds and ensemble.
+MAX_FOLDS = 1
+
+# Save the best model by validation AMS.
+project_directory = os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))
+)
+
+results_directory = os.path.join(
+    project_directory, "higgs", "results_melis"
+)
+
+data_path = os.path.join(
+    results_directory, "processed_data_melis.pt"
+)
+
+models_directory = os.path.join(
+    results_directory, "models_melis"
+)
+
+os.makedirs(models_directory, exist_ok=True)
+
+
+# ==================================================
+# 2. Neural network (35 -> 64 -> 32 -> 1, ReLU)
+# ==================================================
+
+class MelisClassifier(nn.Module):
+
+    def __init__(self, input_dim=35):
+
+        super().__init__()
+
+        self.network = nn.Sequential(
+            nn.Linear(input_dim, 64),
+            nn.ReLU(),
+
+            nn.Linear(64, 32),
+            nn.ReLU(),
+
+            nn.Linear(32, 1)
+        )
+
+    def forward(self, x):
+        return self.network(x)
+
+
+def get_model_config(model):
+
+    layers = []
+
+    for layer in model.network:
+
+        if isinstance(layer, nn.Linear):
+            layers.append({
+                "type": "Linear",
+                "input_features": layer.in_features,
+                "output_features": layer.out_features
+            })
+
+        elif isinstance(layer, nn.ReLU):
+            layers.append({"type": "ReLU"})
+
+        else:
+            layers.append({"type": layer.__class__.__name__})
+
+    linear_layers = [
+        layer for layer in layers if layer["type"] == "Linear"
+    ]
+
+    return {
+        "architecture": model.__class__.__name__,
+        "layers": layers,
+        "number_of_linear_layers": len(linear_layers),
+        "number_of_hidden_layers": len(linear_layers) - 1,
+        "input_features": linear_layers[0]["input_features"],
+        "output_features": linear_layers[-1]["output_features"]
+    }
+
+
+# ==================================================
+# 3. Helpers: per-fold normalisation and metrics
+# ==================================================
+
+def normalise_fold(data, fold, num_original):
+    """Standardise the 25 original columns with this fold's stats.
+
+    The engineered columns keep their fixed scale, and originally
+    missing entries stay 0.
+    """
+
+    train_idx = fold["train_indices"]
+    val_idx = fold["val_indices"]
+
+    X_train = data["X_train_base"][train_idx].clone()
+    X_val = data["X_train_base"][val_idx].clone()
+    X_test = data["X_test_base"].clone()
+
+    means = fold["means"]
+    stds = fold["stds"]
+
+    train_missing = data["train_missing_original"]
+    test_missing = data["test_missing_original"]
+
+    for j in range(num_original):
+
+        mean = means[j]
+        std = stds[j]
+
+        valid = ~train_missing[train_idx, j]
+        X_train[valid, j] = (X_train[valid, j] - mean) / std
+
+        valid = ~train_missing[val_idx, j]
+        X_val[valid, j] = (X_val[valid, j] - mean) / std
+
+        valid = ~test_missing[:, j]
+        X_test[valid, j] = (X_test[valid, j] - mean) / std
+
+    return X_train, X_val, X_test
+
+
+def equalise_class_weights(weights, labels):
+    """Scale weights so signal and background have equal total weight."""
+
+    weights = weights.clone().double()
+
+    signal = labels == 1
+    background = labels == 0
+
+    signal_total = weights[signal].sum()
+    background_total = weights[background].sum()
+
+    if signal_total > 0 and background_total > 0:
+        weights[background] *= signal_total / background_total
+
+    return weights
+
+
+def find_best_ams_threshold(labels, predictions, weights):
+
+    labels = torch.tensor(labels, dtype=torch.int64)
+    predictions = torch.tensor(predictions, dtype=torch.float64)
+
+    best_ams = 0.0
+    best_threshold = 0.0
+
+    for threshold in [i / 100 for i in range(1, 100)]:
+
+        ams = calculate_ams(labels, predictions, weights, threshold)
+
+        if ams > best_ams:
+            best_ams = ams
+            best_threshold = threshold
+
+    return best_ams, best_threshold
+
+
+# ==================================================
+# 4. Load and validate processed_data_melis.pt
+# ==================================================
+
+print("Loading:", data_path)
+
+data = torch.load(
+    data_path,
+    map_location="cpu",
+    weights_only=False
+)
+
+required_keys = {
+    "X_train_base", "X_test_base", "y_train", "w_train",
+    "y_test", "w_test", "folds", "original_features",
+    "train_missing_original", "test_missing_original"
+}
+
+missing = required_keys - set(data.keys())
+
+if missing:
+    raise KeyError(
+        f"processed_data_melis.pt is missing keys: {missing}. "
+        "Run prepare_data_melis_updated.py first."
+    )
+
+feature_columns = data["feature_columns"]
+original_features = data["original_features"]
+num_original = len(original_features)
+
+folds = data["folds"]
+
+if MAX_FOLDS is not None:
+    folds = folds[:MAX_FOLDS]
+
+print("Features:", len(feature_columns),
+      "| originals:", num_original)
+print("Training rows:", data["X_train_base"].shape[0])
+print("Test rows:", data["X_test_base"].shape[0])
+print("Folds to train:", len(folds))
+
+y_test = data["y_test"]
+w_test = data["w_test"]
+w_test_ams = equalise_class_weights(w_test, y_test)
+
+model_config = get_model_config(MelisClassifier())
+
+
+# ==================================================
+# 5. Train a single fold
+# ==================================================
+
+def train_one_fold(fold, fold_index):
+
+    torch.manual_seed(456 + fold_index)
+
+    repetition = fold["repetition"]
+    fold_number = fold["fold"]
+
+    print("\n" + "=" * 60)
+    print(f"Fold {fold_index + 1}/{len(folds)} "
+          f"(repetition {repetition}, fold {fold_number})")
+    print("=" * 60)
+
+    X_train, X_val, X_test = normalise_fold(data, fold, num_original)
+
+    y_train = data["y_train"][fold["train_indices"]]
+    y_val = data["y_train"][fold["val_indices"]]
+
+    w_val = data["w_train"][fold["val_indices"]]
+    w_val_ams = equalise_class_weights(w_val, y_val)
+
+    train_loader = DataLoader(
+        TensorDataset(X_train, y_train),
+        batch_size=BATCH_SIZE,
+        shuffle=True
+    )
+
+    val_loader = DataLoader(
+        TensorDataset(X_val, y_val),
+        batch_size=BATCH_SIZE,
+        shuffle=False
+    )
+
+    model = MelisClassifier()
+    criterion = nn.BCEWithLogitsLoss()
+    optimizer = torch.optim.Adam(
+        model.parameters(), lr=LEARNING_RATE
+    )
+
+    best_val_ams = 0.0
+    best_threshold = 0.0
+    best_epoch = 0
+    best_state = None
+    history = []
+
+    for epoch in range(NUM_EPOCHS):
+
+        # Training.
+        model.train()
+        total_train_loss = 0.0
+
+        for features, labels in train_loader:
+
+            optimizer.zero_grad()
+
+            outputs = model(features)
+            loss = criterion(outputs, labels.unsqueeze(1))
+
+            loss.backward()
+            optimizer.step()
+
+            total_train_loss += loss.item() * features.size(0)
+
+        train_loss = total_train_loss / len(train_loader.dataset)
+
+        # Validation.
+        model.eval()
+        total_val_loss = 0.0
+        all_predictions = []
+        all_labels = []
+
+        with torch.no_grad():
+
+            for features, labels in val_loader:
+
+                outputs = model(features)
+                loss = criterion(outputs, labels.unsqueeze(1))
+
+                total_val_loss += loss.item() * features.size(0)
+
+                probabilities = torch.sigmoid(outputs)
+                all_predictions.extend(
+                    probabilities.squeeze(1).tolist()
+                )
+                all_labels.extend(labels.tolist())
+
+        val_loss = total_val_loss / len(val_loader.dataset)
+
+        roc_auc = roc_auc_score(all_labels, all_predictions)
+
+        ams, threshold = find_best_ams_threshold(
+            all_labels, all_predictions, w_val_ams
+        )
+
+        predicted_classes = [
+            1 if p >= 0.5 else 0 for p in all_predictions
+        ]
+        f1 = f1_score(all_labels, predicted_classes)
+
+        if ams > best_val_ams:
+            best_val_ams = ams
+            best_threshold = threshold
+            best_epoch = epoch + 1
+            best_state = {
+                key: value.clone()
+                for key, value in model.state_dict().items()
+            }
+
+        history.append({
+            "epoch": epoch + 1,
+            "train_loss": train_loss,
+            "val_loss": val_loss,
+            "val_roc_auc": roc_auc,
+            "val_ams": ams,
+            "val_f1": f1
+        })
+
+        gap = val_loss - train_loss
+
+        print(
+            f"Epoch [{epoch + 1}/{NUM_EPOCHS}] "
+            f"Train {train_loss:.4f} | Val {val_loss:.4f} "
+            f"(gap {gap:+.4f}) | "
+            f"AUC {roc_auc:.4f} | "
+            f"AMS {ams:.4f} (best {best_val_ams:.4f}) | "
+            f"F1 {f1:.4f}"
+        )
+
+    # Restore the best model for this fold.
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    fold_model_path = os.path.join(
+        models_directory,
+        f"fold_{fold_index:02d}_rep{repetition}_f{fold_number}.pth"
+    )
+
+    torch.save({
+        "model_state_dict": model.state_dict(),
+        "model_config": model_config,
+        "fold_index": fold_index,
+        "repetition": repetition,
+        "fold": fold_number,
+        "best_val_ams": best_val_ams,
+        "best_threshold": best_threshold,
+        "best_epoch": best_epoch,
+        "history": history
+    }, fold_model_path)
+
+    # Predict the test set with this fold's best model.
+    model.eval()
+    test_probabilities = []
+
+    with torch.no_grad():
+
+        for start in range(0, X_test.shape[0], BATCH_SIZE):
+
+            batch = X_test[start:start + BATCH_SIZE]
+            outputs = model(batch)
+            probabilities = torch.sigmoid(outputs)
+
+            test_probabilities.append(probabilities.squeeze(1))
+
+    test_probabilities = torch.cat(test_probabilities)
+
+    print(
+        f"Fold done | best val AMS {best_val_ams:.4f} "
+        f"@ epoch {best_epoch}"
+    )
+
+    return test_probabilities, history
+
+
+# ==================================================
+# 6. Train all selected folds
+# ==================================================
+
+start_time = time.time()
+
+all_test_probabilities = []
+
+for fold_index, fold in enumerate(folds):
+
+    probabilities, _ = train_one_fold(fold, fold_index)
+    all_test_probabilities.append(probabilities)
+
+
+# ==================================================
+# 7. Ensemble test predictions and evaluate
+# ==================================================
+
+print("\n" + "=" * 60)
+print("Averaging test predictions across", len(folds), "fold(s)")
+print("=" * 60)
+
+mean_test_probabilities = torch.stack(
+    all_test_probabilities
+).mean(dim=0)
+
+test_auc = roc_auc_score(
+    y_test.tolist(),
+    mean_test_probabilities.tolist()
+)
+
+test_ams, test_threshold = find_best_ams_threshold(
+    y_test.tolist(),
+    mean_test_probabilities.tolist(),
+    w_test_ams
+)
+
+print("Ensemble test ROC-AUC:", round(test_auc, 4))
+print("Ensemble test AMS:", round(test_ams, 4),
+      "@ threshold", test_threshold)
+print("Total time:", round((time.time() - start_time) / 60, 2), "min")
+
+
+# ==================================================
+# 8. Save ensemble results
+# ==================================================
+
+ensemble_path = os.path.join(
+    results_directory, "ensemble_results_melis.pt"
+)
+
+torch.save({
+    "mean_test_probabilities": mean_test_probabilities,
+    "y_test": y_test,
+    "w_test": w_test,
+    "test_roc_auc": test_auc,
+    "test_ams": test_ams,
+    "test_threshold": test_threshold,
+    "num_folds": len(folds),
+    "feature_columns": feature_columns,
+    "model_config": model_config
+}, ensemble_path)
+
+print("\nEnsemble results saved to:", ensemble_path)
