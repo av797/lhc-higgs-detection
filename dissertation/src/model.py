@@ -6,7 +6,10 @@ class HiggsClassifier(nn.Module):
         super().__init__()
 
         self.network = nn.Sequential(
-            nn.Linear(41, 64),
+            nn.Linear(35, 64),
+            nn.ReLU(),
+
+            nn.Linear(64, 64),
             nn.ReLU(),
 
             nn.Linear(64, 32),
