@@ -15,13 +15,21 @@ from sklearn.metrics import roc_auc_score, f1_score
 
 torch.manual_seed(456)
 
+device = torch.device(
+    "cuda" if torch.cuda.is_available() else "cpu"
+)
+
+if device.type == "cuda":
+    print("Device: GPU -", torch.cuda.get_device_name(0))
+else:
+    print("Device: CPU (no GPU available)")
+
 NUM_EPOCHS = 30
 BATCH_SIZE = 1024
 LEARNING_RATE = 0.001
 
-# Train one fold first to verify everything works, then
-# raise this. None means train all 70 folds and ensemble.
-MAX_FOLDS = 1
+# Train all 70 folds and ensemble.
+MAX_FOLDS = None
 
 # Save the best model by validation AMS.
 project_directory = os.path.dirname(
@@ -270,7 +278,7 @@ def train_one_fold(fold, fold_index):
         shuffle=False
     )
 
-    model = MelisClassifier()
+    model = MelisClassifier().to(device)
     criterion = nn.BCEWithLogitsLoss()
     optimizer = torch.optim.Adam(
         model.parameters(), lr=LEARNING_RATE
@@ -290,6 +298,9 @@ def train_one_fold(fold, fold_index):
         total_train_loss = 0.0
 
         for features, labels in train_loader:
+
+            features = features.to(device)
+            labels = labels.to(device)
 
             optimizer.zero_grad()
 
@@ -313,6 +324,9 @@ def train_one_fold(fold, fold_index):
 
             for features, labels in val_loader:
 
+                features = features.to(device)
+                labels = labels.to(device)
+
                 outputs = model(features)
                 loss = criterion(outputs, labels.unsqueeze(1))
 
@@ -320,9 +334,9 @@ def train_one_fold(fold, fold_index):
 
                 probabilities = torch.sigmoid(outputs)
                 all_predictions.extend(
-                    probabilities.squeeze(1).tolist()
+                    probabilities.squeeze(1).cpu().tolist()
                 )
-                all_labels.extend(labels.tolist())
+                all_labels.extend(labels.cpu().tolist())
 
         val_loss = total_val_loss / len(val_loader.dataset)
 
@@ -385,8 +399,13 @@ def train_one_fold(fold, fold_index):
         f"fold_{fold_index:02d}_rep{repetition}_f{fold_number}.pth"
     )
 
+    model_state_cpu = {
+        key: value.detach().cpu()
+        for key, value in model.state_dict().items()
+    }
+
     torch.save({
-        "model_state_dict": model.state_dict(),
+        "model_state_dict": model_state_cpu,
         "model_config": model_config,
         "fold_index": fold_index,
         "repetition": repetition,
@@ -405,11 +424,11 @@ def train_one_fold(fold, fold_index):
 
         for start in range(0, X_test.shape[0], BATCH_SIZE):
 
-            batch = X_test[start:start + BATCH_SIZE]
+            batch = X_test[start:start + BATCH_SIZE].to(device)
             outputs = model(batch)
             probabilities = torch.sigmoid(outputs)
 
-            test_probabilities.append(probabilities.squeeze(1))
+            test_probabilities.append(probabilities.squeeze(1).cpu())
 
     test_probabilities = torch.cat(test_probabilities)
 
