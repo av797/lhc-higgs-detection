@@ -141,19 +141,19 @@ def normalise_fold(data, fold, num_original):
     return X_train, X_val, X_test
 
 
-def equalise_class_weights(weights, labels):
-    """Scale weights so signal and background have equal total weight."""
+def scale_weights_to_full(weights, full_weight_total):
+    """Rescale a subset's raw weights to the full-sample weight total.
+
+    Raw event weights are used for AMS (no class balancing). This only
+    applies Melis's scaling-factor so AMS on a validation subset is
+    comparable to the full sample.
+    """
 
     weights = weights.clone().double()
+    subset_total = weights.sum()
 
-    signal = labels == 1
-    background = labels == 0
-
-    signal_total = weights[signal].sum()
-    background_total = weights[background].sum()
-
-    if signal_total > 0 and background_total > 0:
-        weights[background] *= signal_total / background_total
+    if subset_total > 0:
+        weights *= full_weight_total / subset_total
 
     return weights
 
@@ -225,7 +225,11 @@ print("Folds to train:", len(folds))
 
 y_test = data["y_test"]
 w_test = data["w_test"]
-w_test_ams = equalise_class_weights(w_test, y_test)
+
+# Kaggle/Melis AMS uses the raw provided event weights (no class
+# balancing). Only scale subset weights up to the full-sample total.
+total_train_weight = data["w_train"].double().sum().item()
+w_test_ams = w_test.double()
 
 model_config = get_model_config(MelisClassifier())
 
@@ -252,7 +256,7 @@ def train_one_fold(fold, fold_index):
     y_val = data["y_train"][fold["val_indices"]]
 
     w_val = data["w_train"][fold["val_indices"]]
-    w_val_ams = equalise_class_weights(w_val, y_val)
+    w_val_ams = scale_weights_to_full(w_val, total_train_weight)
 
     train_loader = DataLoader(
         TensorDataset(X_train, y_train),
@@ -477,8 +481,8 @@ oob_probabilities = (
 )
 
 oob_labels = data["y_train"][oob_mask]
-oob_weights = equalise_class_weights(
-    data["w_train"][oob_mask], oob_labels
+oob_weights = scale_weights_to_full(
+    data["w_train"][oob_mask], total_train_weight
 )
 
 validation_ams, validation_threshold = find_best_ams_threshold(
@@ -519,6 +523,7 @@ torch.save({
     "threshold": validation_threshold,
     "validation_ams": validation_ams,
     "threshold_source": "out_of_bag_validation",
+    "ams_weight_source": "raw_event_weights",
     "num_folds": len(folds),
     "feature_columns": feature_columns,
     "model_config": model_config
