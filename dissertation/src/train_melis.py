@@ -158,10 +158,15 @@ def equalise_class_weights(weights, labels):
     return weights
 
 
+def to_int_labels(labels):
+
+    return torch.as_tensor(labels, dtype=torch.float64).round().long()
+
+
 def find_best_ams_threshold(labels, predictions, weights):
 
-    labels = torch.tensor(labels, dtype=torch.int64)
-    predictions = torch.tensor(predictions, dtype=torch.float64)
+    labels = to_int_labels(labels)
+    predictions = torch.as_tensor(predictions, dtype=torch.float64)
 
     best_ams = 0.0
     best_threshold = 0.0
@@ -271,6 +276,7 @@ def train_one_fold(fold, fold_index):
     best_threshold = 0.0
     best_epoch = 0
     best_state = None
+    best_val_probabilities = None
     history = []
 
     for epoch in range(NUM_EPOCHS):
@@ -335,6 +341,7 @@ def train_one_fold(fold, fold_index):
                 key: value.clone()
                 for key, value in model.state_dict().items()
             }
+            best_val_probabilities = list(all_predictions)
 
         history.append({
             "epoch": epoch + 1,
@@ -359,6 +366,15 @@ def train_one_fold(fold, fold_index):
     # Restore the best model for this fold.
     if best_state is not None:
         model.load_state_dict(best_state)
+
+    if best_val_probabilities is not None:
+        val_probabilities = torch.tensor(
+            best_val_probabilities, dtype=torch.float32
+        )
+    else:
+        val_probabilities = torch.tensor(
+            all_predictions, dtype=torch.float32
+        )
 
     fold_model_path = os.path.join(
         models_directory,
@@ -398,7 +414,7 @@ def train_one_fold(fold, fold_index):
         f"@ epoch {best_epoch}"
     )
 
-    return test_probabilities, history
+    return test_probabilities, val_probabilities, history
 
 
 # ==================================================
@@ -409,10 +425,29 @@ start_time = time.time()
 
 all_test_probabilities = []
 
+# Out-of-bag validation predictions, averaged per training example.
+# This is the only data used to choose the AMS threshold.
+oob_probability_sum = torch.zeros(
+    data["y_train"].shape[0], dtype=torch.float64
+)
+oob_probability_count = torch.zeros(
+    data["y_train"].shape[0], dtype=torch.int64
+)
+
 for fold_index, fold in enumerate(folds):
 
-    probabilities, _ = train_one_fold(fold, fold_index)
-    all_test_probabilities.append(probabilities)
+    test_probabilities, val_probabilities, _ = train_one_fold(
+        fold, fold_index
+    )
+    all_test_probabilities.append(test_probabilities)
+
+    val_idx = fold["val_indices"]
+    oob_probability_sum.index_add_(
+        0, val_idx, val_probabilities.to(torch.float64)
+    )
+    oob_probability_count.index_add_(
+        0, val_idx, torch.ones_like(val_idx)
+    )
 
 
 # ==================================================
@@ -432,15 +467,38 @@ test_auc = roc_auc_score(
     mean_test_probabilities.tolist()
 )
 
-test_ams, test_threshold = find_best_ams_threshold(
-    y_test.tolist(),
-    mean_test_probabilities.tolist(),
-    w_test_ams
+# Choose the AMS threshold from out-of-bag validation predictions only,
+# then apply that fixed threshold to the test predictions.
+oob_mask = oob_probability_count > 0
+
+oob_probabilities = (
+    oob_probability_sum[oob_mask]
+    / oob_probability_count[oob_mask].to(torch.float64)
+)
+
+oob_labels = data["y_train"][oob_mask]
+oob_weights = equalise_class_weights(
+    data["w_train"][oob_mask], oob_labels
+)
+
+validation_ams, validation_threshold = find_best_ams_threshold(
+    oob_labels.tolist(),
+    oob_probabilities.tolist(),
+    oob_weights
+)
+
+test_ams = calculate_ams(
+    to_int_labels(y_test),
+    mean_test_probabilities.to(torch.float64),
+    w_test_ams,
+    validation_threshold
 )
 
 print("Ensemble test ROC-AUC:", round(test_auc, 4))
-print("Ensemble test AMS:", round(test_ams, 4),
-      "@ threshold", test_threshold)
+print("Validation (OOB) AMS:", round(validation_ams, 4),
+      "@ threshold", validation_threshold)
+print("Ensemble test AMS (fixed validation threshold):",
+      round(test_ams, 4))
 print("Total time:", round((time.time() - start_time) / 60, 2), "min")
 
 
@@ -458,7 +516,9 @@ torch.save({
     "w_test": w_test,
     "test_roc_auc": test_auc,
     "test_ams": test_ams,
-    "test_threshold": test_threshold,
+    "threshold": validation_threshold,
+    "validation_ams": validation_ams,
+    "threshold_source": "out_of_bag_validation",
     "num_folds": len(folds),
     "feature_columns": feature_columns,
     "model_config": model_config
