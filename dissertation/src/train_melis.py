@@ -26,8 +26,8 @@ NUM_EPOCHS = 30
 BATCH_SIZE = 1024
 LEARNING_RATE = 0.001
 
-# Quick GPU verification: one fold. Set to None for the full bag.
-MAX_FOLDS = 1
+# Train all 70 folds and ensemble.
+MAX_FOLDS = None
 
 # Save the best model by validation AMS.
 project_directory = os.path.dirname(
