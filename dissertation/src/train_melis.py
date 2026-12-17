@@ -3,9 +3,7 @@ import time
 import torch
 import torch.nn as nn
 
-from torch.utils.data import TensorDataset, DataLoader
-
-from metrics import calculate_ams
+from metrics import calculate_ams, find_best_ams_threshold
 from sklearn.metrics import roc_auc_score, f1_score
 
 
@@ -28,8 +26,8 @@ NUM_EPOCHS = 30
 BATCH_SIZE = 1024
 LEARNING_RATE = 0.001
 
-# Train all 70 folds and ensemble.
-MAX_FOLDS = None
+# Quick GPU verification: one fold. Set to None for the full bag.
+MAX_FOLDS = 1
 
 # Save the best model by validation AMS.
 project_directory = os.path.dirname(
@@ -171,23 +169,28 @@ def to_int_labels(labels):
     return torch.as_tensor(labels, dtype=torch.float64).round().long()
 
 
-def find_best_ams_threshold(labels, predictions, weights):
+def epoch_batch_indices(num_rows, batch_size, device):
+    """Yield shuffled batch indices on the GPU.
 
-    labels = to_int_labels(labels)
-    predictions = torch.as_tensor(predictions, dtype=torch.float64)
+    Matches torch DataLoader(RandomSampler) RNG consumption exactly:
+    the iterator consumes one base seed, then RandomSampler consumes
+    a seed for torch.randperm. Verified against DataLoader over
+    multiple epochs.
+    """
 
-    best_ams = 0.0
-    best_threshold = 0.0
+    # DataLoader's iterator consumes a base seed before the sampler.
+    torch.empty((), dtype=torch.int64).random_().item()
 
-    for threshold in [i / 100 for i in range(1, 100)]:
+    seed = int(torch.empty((), dtype=torch.int64).random_().item())
+    generator = torch.Generator()
+    generator.manual_seed(seed)
 
-        ams = calculate_ams(labels, predictions, weights, threshold)
+    permutation = torch.randperm(
+        num_rows, generator=generator
+    ).to(device)
 
-        if ams > best_ams:
-            best_ams = ams
-            best_threshold = threshold
-
-    return best_ams, best_threshold
+    for start in range(0, num_rows, batch_size):
+        yield permutation[start:start + batch_size]
 
 
 # ==================================================
@@ -264,19 +267,16 @@ def train_one_fold(fold, fold_index):
     y_val = data["y_train"][fold["val_indices"]]
 
     w_val = data["w_train"][fold["val_indices"]]
-    w_val_ams = scale_weights_to_full(w_val, total_train_weight)
+    w_val_ams = scale_weights_to_full(
+        w_val, total_train_weight
+    ).to(device)
 
-    train_loader = DataLoader(
-        TensorDataset(X_train, y_train),
-        batch_size=BATCH_SIZE,
-        shuffle=True
-    )
-
-    val_loader = DataLoader(
-        TensorDataset(X_val, y_val),
-        batch_size=BATCH_SIZE,
-        shuffle=False
-    )
+    # Keep the whole fold on the GPU so batches never touch the CPU.
+    X_train = X_train.to(device)
+    X_val = X_val.to(device)
+    X_test = X_test.to(device)
+    y_train = y_train.to(device)
+    y_val = y_val.to(device)
 
     model = MelisClassifier().to(device)
     criterion = nn.BCEWithLogitsLoss()
@@ -293,14 +293,20 @@ def train_one_fold(fold, fold_index):
 
     for epoch in range(NUM_EPOCHS):
 
+        epoch_start = time.time()
+
         # Training.
         model.train()
-        total_train_loss = 0.0
+        total_train_loss = torch.zeros(
+            (), dtype=torch.float64, device=device
+        )
 
-        for features, labels in train_loader:
+        for batch_indices in epoch_batch_indices(
+            X_train.shape[0], BATCH_SIZE, device
+        ):
 
-            features = features.to(device)
-            labels = labels.to(device)
+            features = X_train[batch_indices]
+            labels = y_train[batch_indices]
 
             optimizer.zero_grad()
 
@@ -310,46 +316,62 @@ def train_one_fold(fold, fold_index):
             loss.backward()
             optimizer.step()
 
-            total_train_loss += loss.item() * features.size(0)
+            total_train_loss += (
+                loss.detach().double() * features.size(0)
+            )
 
-        train_loss = total_train_loss / len(train_loader.dataset)
+        train_loss = (
+            total_train_loss / X_train.shape[0]
+        ).item()
 
         # Validation.
         model.eval()
-        total_val_loss = 0.0
+        total_val_loss = torch.zeros(
+            (), dtype=torch.float64, device=device
+        )
         all_predictions = []
         all_labels = []
 
         with torch.no_grad():
 
-            for features, labels in val_loader:
+            for start in range(0, X_val.shape[0], BATCH_SIZE):
 
-                features = features.to(device)
-                labels = labels.to(device)
+                features = X_val[start:start + BATCH_SIZE]
+                labels = y_val[start:start + BATCH_SIZE]
 
                 outputs = model(features)
                 loss = criterion(outputs, labels.unsqueeze(1))
 
-                total_val_loss += loss.item() * features.size(0)
+                total_val_loss += (
+                    loss.detach().double() * features.size(0)
+                )
 
                 probabilities = torch.sigmoid(outputs)
-                all_predictions.extend(
-                    probabilities.squeeze(1).cpu().tolist()
+                all_predictions.append(
+                    probabilities.squeeze(1)
                 )
-                all_labels.extend(labels.cpu().tolist())
+                all_labels.append(labels)
 
-        val_loss = total_val_loss / len(val_loader.dataset)
+        val_loss = (
+            total_val_loss / X_val.shape[0]
+        ).item()
 
-        roc_auc = roc_auc_score(all_labels, all_predictions)
+        all_predictions = torch.cat(all_predictions)
+        all_labels = torch.cat(all_labels)
 
         ams, threshold = find_best_ams_threshold(
             all_labels, all_predictions, w_val_ams
         )
 
-        predicted_classes = [
-            1 if p >= 0.5 else 0 for p in all_predictions
-        ]
-        f1 = f1_score(all_labels, predicted_classes)
+        # sklearn metrics need NumPy, so transfer once per epoch.
+        labels_numpy = all_labels.detach().cpu().numpy()
+        predictions_numpy = all_predictions.detach().cpu().numpy()
+
+        roc_auc = roc_auc_score(labels_numpy, predictions_numpy)
+        f1 = f1_score(
+            labels_numpy.astype(int),
+            (predictions_numpy >= 0.5).astype(int)
+        )
 
         if ams > best_val_ams:
             best_val_ams = ams
@@ -359,7 +381,7 @@ def train_one_fold(fold, fold_index):
                 key: value.clone()
                 for key, value in model.state_dict().items()
             }
-            best_val_probabilities = list(all_predictions)
+            best_val_probabilities = all_predictions.detach().clone()
 
         history.append({
             "epoch": epoch + 1,
@@ -371,6 +393,7 @@ def train_one_fold(fold, fold_index):
         })
 
         gap = val_loss - train_loss
+        epoch_time = time.time() - epoch_start
 
         print(
             f"Epoch [{epoch + 1}/{NUM_EPOCHS}] "
@@ -378,7 +401,7 @@ def train_one_fold(fold, fold_index):
             f"(gap {gap:+.4f}) | "
             f"AUC {roc_auc:.4f} | "
             f"AMS {ams:.4f} (best {best_val_ams:.4f}) | "
-            f"F1 {f1:.4f}"
+            f"F1 {f1:.4f} | {epoch_time:.2f}s"
         )
 
     # Restore the best model for this fold.
@@ -386,13 +409,9 @@ def train_one_fold(fold, fold_index):
         model.load_state_dict(best_state)
 
     if best_val_probabilities is not None:
-        val_probabilities = torch.tensor(
-            best_val_probabilities, dtype=torch.float32
-        )
+        val_probabilities = best_val_probabilities.float().cpu()
     else:
-        val_probabilities = torch.tensor(
-            all_predictions, dtype=torch.float32
-        )
+        val_probabilities = all_predictions.detach().float().cpu()
 
     fold_model_path = os.path.join(
         models_directory,
@@ -424,13 +443,13 @@ def train_one_fold(fold, fold_index):
 
         for start in range(0, X_test.shape[0], BATCH_SIZE):
 
-            batch = X_test[start:start + BATCH_SIZE].to(device)
+            batch = X_test[start:start + BATCH_SIZE]
             outputs = model(batch)
             probabilities = torch.sigmoid(outputs)
 
-            test_probabilities.append(probabilities.squeeze(1).cpu())
+            test_probabilities.append(probabilities.squeeze(1))
 
-    test_probabilities = torch.cat(test_probabilities)
+    test_probabilities = torch.cat(test_probabilities).float().cpu()
 
     print(
         f"Fold done | best val AMS {best_val_ams:.4f} "
